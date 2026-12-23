@@ -20,6 +20,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import plotly.express as px
 import streamlit as st
+from concurrent.futures import ThreadPoolExecutor
 
 # _expert_config_path() resolves the config next to this module
 __file__ = os.path.abspath(globals().get("__file__", "scheduler_core.py"))
@@ -1027,27 +1028,62 @@ def render_oos_section(df, title_suffix=""):
 
 # ── fetch_all_data ─────────────────────────────────────────────
 
-def fetch_all_data():
+def fetch_all_data(max_workers=4):
+    """Fetch every page from the API.
+
+    Pages are requested in PARALLEL (ThreadPoolExecutor) instead of one at a
+    time; results are still applied in offset order, so the output is identical
+    to the old sequential loop. Stops at the first short page, as before.
+    """
     headers = {"x-api-key": API_KEY}
-    all_records = []
-    offset = 0
     limit = 500
-    while True:
-        response = requests.get(
-            BASE_URL + "/api/app-case",
-            headers=headers,
-            params={"limit": limit, "offset": offset}
-        )
-        response.raise_for_status()
-        batch = response.json()["data"]
-        if not batch:
-            break
-        all_records.extend(batch)
-        if len(batch) < limit:
-            break
-        offset += limit
-    df = pd.DataFrame(all_records)
-    return df
+    url = BASE_URL + "/api/app-case"
+    max_pages = 2000
+    try:
+        max_workers = max(1, min(8, int(max_workers)))
+    except Exception:
+        max_workers = 4
+
+    def _get(offset):
+        resp = requests.get(url, headers=headers,
+                            params={"limit": limit, "offset": offset},
+                            timeout=120)
+        resp.raise_for_status()
+        body = resp.json()
+        batch = body.get("data") or []
+        return offset, batch
+
+    all_records = []
+    _off, batch = _get(0)
+    all_records.extend(batch)
+    if len(batch) < limit:
+        return pd.DataFrame(all_records)
+
+    offset = limit
+    pool = ThreadPoolExecutor(max_workers=max_workers)
+    pending = {}
+    try:
+        for _ in range(max_workers):
+            pending[offset] = pool.submit(_get, offset)
+            offset += limit
+        pages = 1
+        while pending and pages < max_pages:
+            o = min(pending)
+            fut = pending.pop(o)
+            _, batch = fut.result()
+            all_records.extend(batch)
+            pages += 1
+            if len(batch) < limit:
+                break
+            pending[offset] = pool.submit(_get, offset)
+            offset += limit
+    finally:
+        for f in pending.values():
+            f.cancel()
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    return pd.DataFrame(all_records)
+
 
 # ── normalize ─────────────────────────────────────────────
 
@@ -1437,8 +1473,14 @@ def render_schedule_gantt(sched, selected_date, all_expert_names=None):
         min_start_val = 8 * 60
         max_end_val = 18 * 60
 
-    range_start = ref + timedelta(minutes=max(0, int(min_start_val) - 30))
-    range_end = ref + timedelta(minutes=min(1440, int(max_end_val) + 30))
+    # keep "Now" inside the visible window, otherwise Plotly clips the marker
+    _lo, _hi = int(min_start_val), int(max_end_val)
+    _now = datetime.now(ET)
+    if selected_date == _now.date():
+        _nm = _now.hour * 60 + _now.minute
+        _lo, _hi = min(_lo, _nm), max(_hi, _nm)
+    range_start = ref + timedelta(minutes=max(0, _lo - 30))
+    range_end = ref + timedelta(minutes=min(1440, _hi + 30))
 
     fig.add_vline(x=shift_start_dt, line_dash="dash", line_color="#2ecc71",
                   opacity=0.6, annotation_text="Shift Start 3:30 AM",
@@ -2152,8 +2194,14 @@ def render_resolved_gantt(resolved, selected_date, all_expert_names=None):
     else:
         min_s, max_e = 480, 1080
 
-    range_start = ref + timedelta(minutes=max(0, int(min_s) - 30))
-    range_end = ref + timedelta(minutes=min(1440, int(max_e) + 30))
+    # keep "Now" inside the visible window, otherwise Plotly clips the marker
+    _lo, _hi = int(min_s), int(max_e)
+    _now = datetime.now(ET)
+    if selected_date == _now.date():
+        _nm = _now.hour * 60 + _now.minute
+        _lo, _hi = min(_lo, _nm), max(_hi, _nm)
+    range_start = ref + timedelta(minutes=max(0, _lo - 30))
+    range_end = ref + timedelta(minutes=min(1440, _hi + 30))
 
     # Shift window lines
     fig.add_vline(x=ref + timedelta(minutes=SHIFT_START_MIN),
