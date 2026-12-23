@@ -41,9 +41,9 @@ try:
 except Exception:
     HAS_AUTOREFRESH = False
 
-APP_VERSION = "SCHED v3.1 — status lanes · stacked bars · live refresh · 6h login"
+APP_VERSION = "SCHED v3.2 — status lanes · stacked bars · live refresh · 6h login"
 
-st.set_page_config(page_title="Vizva Scheduler [v3.1]", page_icon="🗓️", layout="wide")
+st.set_page_config(page_title="Vizva Scheduler [v3.2]", page_icon="🗓️", layout="wide")
 
 API_KEY = st.secrets.get("API_KEY", "")
 BASE_URL = st.secrets.get("BASE_URL", "")
@@ -495,8 +495,14 @@ def render_planner(df, all_expert_names, selected_date):
     if df.empty:
         tmin, tmax = 480.0, 1080.0
     else:
-        tmin = float(max(0, int(df["start_min"].min()) - 30))
-        tmax = float(min(1440, int(df["end_min"].max()) + 30))
+        _lo = int(df["start_min"].min())
+        _hi = int(df["end_min"].max())
+        _now = datetime.now(EDT)
+        if selected_date == _now.date():          # keep the "Now" line visible
+            _nm = _now.hour * 60 + _now.minute
+            _lo, _hi = min(_lo, _nm), max(_hi, _nm)
+        tmin = float(max(0, _lo - 30))
+        tmax = float(min(1440, _hi + 30))
     span = max(tmax - tmin, 1.0)
     clashes = clash_keys(df)
 
@@ -827,8 +833,11 @@ def main():
     selected_date = st.session_state.get("schedule_date", date.today())
     today = datetime.now(EDT).date()
     if selected_date != today:
-        st.info("The manual planner is available **today only** (%s " + tz_abbr() + "). You are viewing %s "
-                "— pick today's date above to plan lanes." % (today, selected_date))
+        st.warning(
+            "⏳ **The Manual Planner is available for today only.**\n\n"
+            "You are viewing **" + str(selected_date) + "**, but today is **" + str(today) +
+            "** (" + tz_abbr() + "). Pick today's date in the date selector above to plan lanes."
+        )
         render_pending_tasks(all_case_df)
         return
 
